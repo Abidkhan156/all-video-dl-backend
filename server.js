@@ -14,6 +14,9 @@
 //                         Content-Disposition: attachment, so the
 //                         browser downloads it directly.
 //   GET  /api/health  -> {ok:true, ytdlp:true/false}
+//   GET  /api/proxy?url=... -> fetches a page server-side and
+//                              returns it (v2.1 in-browser proxy,
+//                              Auto mode — not a VPN).
 //
 // Requirements: Node.js 20+, yt-dlp and ffmpeg installed.
 //   macOS:   brew install yt-dlp ffmpeg
@@ -58,7 +61,6 @@ function isPlaylistUrl(url) {
   return u.includes("list=") || u.includes("/playlist") || u.includes("/collection");
 }
 
-// Run yt-dlp and return stdout as text. Rejects on non-zero exit.
 function runYtDlp(args, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     const p = spawn("yt-dlp", args, { timeout: timeoutMs });
@@ -70,8 +72,6 @@ function runYtDlp(args, timeoutMs = 60000) {
   });
 }
 
-// Pick the format yt-dlp should return for one quality choice.
-// "best" = best mp4 <=1080p; a height = best mp4 at/below that height.
 function formatSelector(quality) {
   if (quality === "audio") return "bestaudio/best";
   const h = parseInt(String(quality || "").replace("p", ""), 10);
@@ -82,6 +82,35 @@ function formatSelector(quality) {
 app.get("/api/health", async (req, res) => {
   try { await runYtDlp(["--version"], 10000); res.json({ ok: true, ytdlp: true }); }
   catch (e) { res.json({ ok: true, ytdlp: false, error: e.message }); }
+});
+
+app.get("/api/proxy", async (req, res) => {
+  const url = String(req.query.url || "").trim();
+  if (!/^https?:\/\//i.test(url)) return res.status(400).send("A valid https:// url is required.");
+  let host = "";
+  try { host = new URL(url).hostname.toLowerCase(); } catch { return res.status(400).send("Invalid url."); }
+  const blocked = host === "localhost" || host.endsWith(".local") ||
+    /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(host) || host === "169.254.169.254" ||
+    host === "[::1]" || host === "metadata.google.internal";
+  if (blocked) return res.status(403).send("That target is not allowed through the proxy.");
+  try {
+    const upstream = await fetch(url, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+        Accept: req.headers.accept || "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+      redirect: "follow",
+    });
+    res.status(upstream.status);
+    const ct = upstream.headers.get("content-type");
+    if (ct) res.setHeader("Content-Type", ct);
+    const body = await upstream.arrayBuffer();
+    res.send(Buffer.from(body));
+  } catch (e) {
+    res.status(502).send("Proxy could not fetch that page: " + e.message);
+  }
 });
 
 app.post("/api/info", async (req, res) => {
