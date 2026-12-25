@@ -2,6 +2,7 @@
 // POST /api/info, GET /api/download, GET /api/health, GET /api/proxy (v1.4 Full Cloud streaming + Range), GET /api/lite (v1.2/v1.3 Lite exclusions + blank guard)
 const express = require("express");
 const cors = require("cors");
+const net = require("net");
 const { spawn } = require("child_process");
 const { Readable } = require("stream");
 const app = express();
@@ -277,4 +278,27 @@ app.get("/api/download", (req, res) => {
   p.on("error", () => { if (!res.headersSent) res.status(500).send("yt-dlp is not installed on this server."); else res.end(); });
   p.on("close", (code) => { if (code !== 0 && !res.writableEnded) res.end(); });
 });
-app.listen(PORT, () => console.log("All Video Downloader backend on port " + PORT));
+
+// --- CONNECT tunnel for the USA Proxy app ---
+const server = app.listen(PORT, () => console.log("All Video Downloader backend on port " + PORT));
+server.on("connect", (req, cltSocket, head) => {
+  const target = String(req.url || "");
+  const colon = target.lastIndexOf(":");
+  const host = (colon > 0 ? target.slice(0, colon) : target).toLowerCase();
+  const port = parseInt(colon > 0 ? target.slice(colon + 1) : "", 10);
+  const fail = (code, msg) => {
+    try { cltSocket.write(`HTTP/1.1 ${code} ${msg}\r\n\r\n`); } catch {}
+    cltSocket.end();
+  };
+  if (!host || (port !== 443 && port !== 80)) return fail(400, "Bad Request");
+  if (blockedHost(host)) return fail(403, "Forbidden");
+  const upstream = net.connect(port, host, () => {
+    cltSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    if (head && head.length) upstream.write(head);
+    cltSocket.pipe(upstream);
+    upstream.pipe(cltSocket);
+  });
+  upstream.setTimeout(10 * 60 * 1000, () => { upstream.destroy(); cltSocket.destroy(); });
+  upstream.on("error", () => fail(502, "Bad Gateway"));
+  cltSocket.on("error", () => upstream.destroy());
+});
