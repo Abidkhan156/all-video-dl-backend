@@ -1,59 +1,12 @@
 // All Video Downloader — minimal backend (Node.js + yt-dlp)
-// -----------------------------------------------------------
-// This is the small server the web tool needs for YouTube /
-// Instagram / Facebook / TikTok links. Blogger cannot do this
-// on its own: those sites do not give a web page a direct MP4
-// link, and browsers block cross-site fetching (CORS).
-//
-// What it does:
-//   POST /api/info     {url} -> title, thumbnail, platform,
-//                              isPlaylist, videos[{title, thumbnail,
-//                              url, directUrl, formats[]}]
-//   GET  /api/download?url=...&quality=720p
-//                      -> streams the video file back with
-//                         Content-Disposition: attachment, so the
-//                         browser downloads it directly.
-//   GET  /api/health  -> {ok:true, ytdlp:true/false}
-//   GET  /api/proxy?url=... -> fetches a page server-side and
-//                              returns it (v2.1 in-browser proxy,
-//                              Auto mode — not a VPN).
-//   GET  /api/lite?url=...&images=lazy|off|full
-//                      -> Cloud / Lite speed mode (v1.2): the fast
-//                         Railway server fetches the page, strips
-//                         scripts / trackers / ads, lazy-loads or
-//                         drops images, minifies the HTML and returns
-//                         a much smaller page for slow internet.
-//                         X-Lite-*-Bytes headers report the saving.
-//
-// Requirements: Node.js 20+, yt-dlp and ffmpeg installed.
-//   macOS:   brew install yt-dlp ffmpeg
-//   Ubuntu:  sudo apt install yt-dlp ffmpeg
-//   Windows: winget install yt-dlp ffmpeg
-//
-// Run:
-//   npm install
-//   npm start          # listens on PORT (default 3001)
-//
-// Deploy (simplest free/low-cost route — see README.md):
-//   Render.com free web service from this folder, with
-//   yt-dlp installed via the Dockerfile, or Railway (~$5/mo).
-//   Then paste that public URL into BACKEND_URL in index.html.
-//
-// Legal: only download videos you own or have permission to
-// download. This server must not be used to bypass DRM or to
-// download copyrighted material without permission.
-
 const express = require("express");
 const cors = require("cors");
 const { spawn } = require("child_process");
-
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "100kb" }));
-
 const PORT = process.env.PORT || 3001;
 const MAX_VIDEOS = 50;
-
 function detectPlatform(url) {
   const u = (url || "").toLowerCase();
   if (/youtu\.be|youtube\.com/.test(u)) return "youtube";
@@ -67,7 +20,6 @@ function isPlaylistUrl(url) {
   const u = (url || "").toLowerCase();
   return u.includes("list=") || u.includes("/playlist") || u.includes("/collection");
 }
-
 function runYtDlp(args, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     const p = spawn("yt-dlp", args, { timeout: timeoutMs });
@@ -78,26 +30,22 @@ function runYtDlp(args, timeoutMs = 60000) {
     p.on("close", (code) => (code === 0 ? resolve(out) : reject(new Error(err.trim().split("\n").pop() || ("yt-dlp exited with code " + code)))));
   });
 }
-
 function formatSelector(quality) {
   if (quality === "audio") return "bestaudio/best";
   const h = parseInt(String(quality || "").replace("p", ""), 10);
   if (!h) return "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best";
   return `bestvideo[ext=mp4][height<=${h}]+bestaudio[ext=m4a]/best[ext=mp4][height<=${h}]/best`;
 }
-
 app.get("/api/health", async (req, res) => {
   try { await runYtDlp(["--version"], 10000); res.json({ ok: true, ytdlp: true }); }
   catch (e) { res.json({ ok: true, ytdlp: false, error: e.message }); }
 });
-
 function blockedHost(host) {
   return host === "localhost" || host.endsWith(".local") ||
     /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) ||
     /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(host) || host === "169.254.169.254" ||
     host === "[::1]" || host === "metadata.google.internal";
 }
-
 function parseTargetUrl(req, res) {
   const url = String(req.query.url || "").trim();
   if (!/^https?:\/\//i.test(url)) { res.status(400).send("A valid https:// url is required."); return null; }
@@ -106,10 +54,35 @@ function parseTargetUrl(req, res) {
   if (blockedHost(host)) { res.status(403).send("That target is not allowed."); return null; }
   return url;
 }
-
 const LITE_PLACEHOLDER =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='320' height='180'%3E%3Crect width='100%25' height='100%25' fill='%23e8eaed'/%3E%3Ctext x='50%25' y='50%25' font-size='16' fill='%235f6368' text-anchor='middle'%3ETap to load image%3C/text%3E%3C/svg%3E";
-
+const LITE_EXCLUDED_HOSTS = [
+  "google.com", "youtube.com", "youtu.be",
+  "instagram.com", "facebook.com", "fb.com", "fb.watch",
+  "tiktok.com",
+];
+const LITE_INTERACTIVE_PATHS = [
+  "login", "signin", "sign-in", "signup", "sign-up",
+  "auth", "account", "checkout", "payment", "pay", "settings",
+];
+function liteExcludedUrl(pageUrl) {
+  let host = "";
+  try { host = new URL(pageUrl).hostname.toLowerCase(); } catch { return true; }
+  if (LITE_EXCLUDED_HOSTS.some((h) => host === h || host.endsWith("." + h))) return true;
+  let path = "";
+  try { path = new URL(pageUrl).pathname.toLowerCase(); } catch { return false; }
+  return path.split("/").filter(Boolean).some((s) => LITE_INTERACTIVE_PATHS.includes(s));
+}
+function liteVisibleTextLength(html) {
+  let text = String(html);
+  text = text.replace(/<(script|style|noscript)[^>]*>[\s\S]*?<\/\1\s*>/gi, " ");
+  text = text.replace(/<[^>]+>/g, " ");
+  text = text.replace(/&nbsp;/g, " ").replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&apos;/g, "'");
+  return text.replace(/\s+/g, " ").trim().length;
+}
+const LITE_BLANK_MIN_VISIBLE_CHARS = 200;
 function liteHtml(html, pageUrl, imagesMode) {
   let out = String(html);
   out = out.replace(/<!--[\s\S]*?-->/g, "");
@@ -165,7 +138,6 @@ function liteHtml(html, pageUrl, imagesMode) {
   out = out.replace(/[ \t]+\n/g, "\n").trim();
   return out;
 }
-
 app.get("/api/lite", async (req, res) => {
   const url = parseTargetUrl(req, res);
   if (!url) return;
@@ -191,9 +163,19 @@ app.get("/api/lite", async (req, res) => {
       res.setHeader("X-Lite-Saved-Percent", "0");
       return res.status(upstream.status).send(buf);
     }
+    if (liteExcludedUrl(url)) {
+      res.setHeader("Content-Type", upstream.headers.get("content-type") || "text/html; charset=utf-8");
+      res.setHeader("X-Lite-Bytes", String(buf.length));
+      res.setHeader("X-Lite-Saved-Bytes", "0");
+      res.setHeader("X-Lite-Saved-Percent", "0");
+      res.setHeader("X-Lite-Excluded", "1");
+      return res.status(upstream.status).send(buf);
+    }
     const lite = liteHtml(buf.toString("utf-8"), url, imagesMode);
     const liteBuf = Buffer.from(lite, "utf-8");
-    const useBuf = liteBuf.length < buf.length ? liteBuf : buf;
+    let useBuf = liteBuf;
+    if (liteVisibleTextLength(lite) < LITE_BLANK_MIN_VISIBLE_CHARS) useBuf = buf;
+    if (useBuf.length >= buf.length) useBuf = buf;
     const saved = Math.max(0, buf.length - useBuf.length);
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("X-Lite-Bytes", String(useBuf.length));
@@ -204,7 +186,6 @@ app.get("/api/lite", async (req, res) => {
     res.status(502).send("Lite could not fetch that page: " + e.message);
   }
 });
-
 app.get("/api/proxy", async (req, res) => {
   const url = parseTargetUrl(req, res);
   if (!url) return;
@@ -226,7 +207,6 @@ app.get("/api/proxy", async (req, res) => {
     res.status(502).send("Proxy could not fetch that page: " + e.message);
   }
 });
-
 app.post("/api/info", async (req, res) => {
   const url = String(req.body && req.body.url || "").trim();
   if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: "Please send a valid https:// link." });
@@ -267,7 +247,6 @@ app.post("/api/info", async (req, res) => {
     res.status(502).json({ error: "Could not read that link: " + e.message });
   }
 });
-
 app.get("/api/download", (req, res) => {
   const url = String(req.query.url || "").trim();
   const quality = String(req.query.quality || "720p");
@@ -285,5 +264,4 @@ app.get("/api/download", (req, res) => {
   p.on("error", () => { if (!res.headersSent) res.status(500).send("yt-dlp is not installed on this server."); else res.end(); });
   p.on("close", (code) => { if (code !== 0 && !res.writableEnded) res.end(); });
 });
-
 app.listen(PORT, () => console.log("All Video Downloader backend on port " + PORT));
