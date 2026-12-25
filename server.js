@@ -1,7 +1,9 @@
 // All Video Downloader — minimal backend (Node.js + yt-dlp)
+// POST /api/info, GET /api/download, GET /api/health, GET /api/proxy (v1.4 Full Cloud streaming + Range), GET /api/lite (v1.2/v1.3 Lite exclusions + blank guard)
 const express = require("express");
 const cors = require("cors");
 const { spawn } = require("child_process");
+const { Readable } = require("stream");
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "100kb" }));
@@ -195,14 +197,25 @@ app.get("/api/proxy", async (req, res) => {
         "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
         Accept: req.headers.accept || "*/*",
         "Accept-Language": "en-US,en;q=0.9",
+        ...(req.headers.range ? { Range: req.headers.range } : {}),
+        ...(req.headers.referer ? { Referer: req.headers.referer } : {}),
       },
       redirect: "follow",
     });
     res.status(upstream.status);
     const ct = upstream.headers.get("content-type");
     if (ct) res.setHeader("Content-Type", ct);
-    const body = await upstream.arrayBuffer();
-    res.send(Buffer.from(body));
+    const cl = upstream.headers.get("content-length");
+    if (cl) res.setHeader("Content-Length", cl);
+    const cr = upstream.headers.get("content-range");
+    if (cr) res.setHeader("Content-Range", cr);
+    const ar = upstream.headers.get("accept-ranges");
+    if (ar) res.setHeader("Accept-Ranges", ar);
+    if (upstream.body) {
+      Readable.fromWeb(upstream.body).pipe(res);
+    } else {
+      res.end();
+    }
   } catch (e) {
     res.status(502).send("Proxy could not fetch that page: " + e.message);
   }
