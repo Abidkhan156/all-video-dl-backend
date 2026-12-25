@@ -67,12 +67,90 @@ function detectPlatform(url) {
   if (/instagram\.com/.test(u)) return "instagram";
   if (/facebook\.com|fb\.watch/.test(u)) return "facebook";
   if (/tiktok\.com/.test(u)) return "tiktok";
+  if (/pornhub\.com/.test(u)) return "pornhub";
+  if (/xhamster\.com|xhamp\.net/.test(u)) return "xhamster";
+  if (/xnxx\.com/.test(u)) return "xnxx";
+  if (/xvideos\.com/.test(u)) return "xvideos";
+  if (/redtube\.com/.test(u)) return "redtube";
   if (/\.(mp4|webm|mov)(\?|$)/.test(u)) return "direct";
   return "unknown";
 }
 function isPlaylistUrl(url) {
   const u = (url || "").toLowerCase();
-  return u.includes("list=") || u.includes("/playlist") || u.includes("/collection");
+  // Category / search / tag / channel pages are lists of videos, not
+  // one video — yt-dlp must list them with --flat-playlist.
+  // (v1.2 Abid Bot: /categories/lesbian, /search/, /tags/, /channels/.)
+  return u.includes("list=") || u.includes("/playlist") ||
+    u.includes("/collection") || u.includes("/categories/") ||
+    u.includes("/category/") || u.includes("/search") ||
+    u.includes("/tags/") || u.includes("/tag/") ||
+    u.includes("/channels/") || u.includes("/channel/") ||
+    u.includes("search=");
+}
+
+// --- v1.2 Abid Bot: scrape fallback for list pages yt-dlp rejects ---
+// yt-dlp says "Unsupported URL" for some category pages (e.g.
+// xhamster.com/categories/lesbian) and some sites block the server IP
+// (Pornhub search: HTTP 410 from Railway). When yt-dlp fails on a
+// LIST page, fetch the page HTML and pull its video-page links out of
+// <a href="..."> tags instead — title from the link text / slug.
+// Sites behind an age-verification wall (xhamster serves a wall, not
+// video links, to a server fetch) return no links here: the app then
+// honestly tells the user to open the page in the Surf tab and tap a
+// video there. Nothing is invented — an empty list stays empty.
+function scrapeVideoList(html, pageUrl) {
+  const base = (() => { try { return new URL(pageUrl); } catch { return null; } })();
+  if (!base) return [];
+  const host = base.hostname.toLowerCase();
+  const seen = new Set();
+  const videos = [];
+  const anchorRe = /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = anchorRe.exec(html)) && videos.length < MAX_VIDEOS) {
+    let href = (m[1] || "").trim();
+    if (!href || href.startsWith("#") || href.startsWith("javascript:")) continue;
+    href = href.replace(/&amp;/g, "&");
+    let abs;
+    try { abs = new URL(href, base).toString(); } catch { continue; }
+    const low = abs.toLowerCase();
+    if (!low.startsWith("http")) continue;
+    let absHost = "";
+    try { absHost = new URL(abs).hostname.toLowerCase(); } catch { continue; }
+    if (absHost !== host && !absHost.endsWith("." + host)) continue;
+    // Video-page shapes per host; generic "/video" fallback last.
+    const isVideoLink =
+      (/xnxx\.com/.test(host) && /\/video-[a-z0-9]+\//.test(low)) ||
+      (/xhamster\.com|xhamp\.net/.test(host) && /\/videos\/[a-z0-9_-]+/.test(low)) ||
+      (/pornhub\.com/.test(host) && /view_video\.php\?viewkey=/.test(low)) ||
+      (/xvideos\.com/.test(host) && /\/video[0-9]+\//.test(low)) ||
+      (/redtube\.com/.test(host) && /\/watch\//.test(low)) ||
+      (/\/videos\/[^/\s]{3,}/.test(low) && !/search/.test(low));
+    if (!isVideoLink) continue;
+    const key = abs.split("#")[0].split("?")[0];
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const rawText = (m[2] || "").replace(/<[^>]+>/g, " ")
+      .replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+      .replace(/\s+/g, " ").trim();
+    const slug = decodeURIComponent(abs.split("/").filter(Boolean).pop() || "")
+      .replace(/[-_]+/g, " ").replace(/\.[a-z0-9]+$/i, "").trim();
+    const title = (rawText.length >= 3 ? rawText : slug).slice(0, 120) || "Video";
+    videos.push({ title, thumbnail: null, url: abs, directUrl: null, formats: [] });
+  }
+  return videos;
+}
+
+async function scrapeListPage(url) {
+  const resp = await fetch(url, {
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+    },
+    redirect: "follow",
+  });
+  const html = await resp.text();
+  return scrapeVideoList(html, url);
 }
 
 // Run yt-dlp and return stdout as text. Rejects on non-zero exit.
@@ -393,6 +471,24 @@ app.post("/api/info", async (req, res) => {
       videos,
     });
   } catch (e) {
+    // v1.2: yt-dlp rejected this URL (often a category/search page
+    // it does not support, or an IP block). Try the HTML scrape
+    // fallback for list pages; a single video that yt-dlp rejects
+    // has no fallback, so its error stands.
+    if (isPlaylistUrl(url)) {
+      try {
+        const scraped = await scrapeListPage(url);
+        if (scraped.length > 0) {
+          return res.json({
+            platform: detectPlatform(url),
+            isPlaylist: true,
+            title: "Videos on this page",
+            thumbnail: null,
+            videos: scraped,
+          });
+        }
+      } catch (_) { /* fall through to the honest error below */ }
+    }
     res.status(502).json({ error: "Could not read that link: " + e.message });
   }
 });
